@@ -58,6 +58,9 @@ class _GroupedBase(nn.Module):
     def __init__(self, num_experts, out_features, in_features):
         super().__init__()
         self.num_experts = num_experts
+        # as Megatron builds TE's grouped linears: gradient-accumulation fusion on, weight gradients not delayed
+        self.fuse_wgrad_accumulation = True
+        self.config = SimpleNamespace(delay_wgrad_compute=False)
         for index in range(num_experts):
             # a frozen LoRA base: only the factors train
             weight = nn.Parameter(torch.randn(out_features, in_features), requires_grad=False)
@@ -236,6 +239,34 @@ def test_expert_qat_gemm_runs_on_the_merged_weights_without_an_adapter_branch():
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
+def test_expert_qat_hands_the_expert_weight_gradients_back_to_autograd():
+    """The merged weights are computed tensors: TE's gradient-accumulation fusion would write their gradients into a
+    main_grad they do not have, so the QAT hosts turn it off. Adapter-branch hosts keep it (their bases train nothing).
+    """
+    qat = _routed_experts(_context(merged_sync=True, expert_qat=True)).experts
+    branch = _routed_experts(_context()).experts
+    assert not qat.linear_fc1.fuse_wgrad_accumulation and not qat.linear_fc2.fuse_wgrad_accumulation
+    assert branch.linear_fc1.fuse_wgrad_accumulation and branch.linear_fc2.fuse_wgrad_accumulation
+
+
+def test_expert_qat_refuses_delayed_weight_gradients():
+    context = _context(merged_sync=True, expert_qat=True)
+    host = _GroupedHost(EXPERTS, 2 * INTERMEDIATE, HIDDEN)
+    host.config = SimpleNamespace(delay_wgrad_compute=True)
+    adapter = LoRAGroupedFC1(
+        hf_prefix="e.",
+        hf_leaves=("w1", "w3"),
+        width=HIDDEN,
+        reference=host.weight0,
+        context=context,
+        num_local_experts=EXPERTS,
+        moe_intermediate=INTERMEDIATE,
+        is_ep=False,
+    )
+    with pytest.raises(AssertionError, match="delay-wgrad-compute"):
+        _attach_routed_host(host, adapter, context)
+
+
 def test_expert_qat_straight_through_gradients_reach_only_the_factors(monkeypatch):
     """Straight-through: the gradient of the rounded GEMM's weight is G^T x (the rounding is the identity in
     backward), and it reaches the shared A and per-expert B of each branch through m * s * B A. The frozen base gets
@@ -269,6 +300,39 @@ def test_expert_qat_straight_through_gradients_reach_only_the_factors(monkeypatc
     torch.testing.assert_close(adapter.w1_B.grad, grad_gate_b, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(adapter.w3_B.grad, grad_up_b, rtol=1e-4, atol=1e-4)
     assert all(parameter.grad is None for parameter in _base_weights(module).values())
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_expert_qat_forward_is_the_bytes_the_sync_sends_on_the_pytorch_encoders(fmt):
+    """Off Blackwell (H100, and CPU here) the sync and the QAT forward encode with miles' PyTorch NVFP4 / MXFP8 path:
+    the forward's weight is what quantize_params_inkling2 sends, decoded as the engine decodes it, bit for bit."""
+    from miles.backends.megatron_utils.megatron_to_hf.processors.quantizer_inkling2 import quantize_params_inkling2
+    from miles_plugins.mbridge.inkling2 import dequantize_mxfp8, dequantize_nvfp4
+    from miles_plugins.models.inkling2.ops import straight_through_expert_weight
+
+    prefix, intermediate, hidden = "model.llm.layers.3.mlp.experts.0.", 64, 128
+    config = {
+        "quant_method": "inkling2",
+        "expert_formats": {f"model.llm.layers.3.mlp.experts.{leaf}": fmt for leaf in ("w13_weight", "w2_weight")},
+    }
+    torch.manual_seed(0)
+    merged_fc1 = torch.randn(2 * intermediate, hidden).to(torch.bfloat16)
+    merged_fc2 = torch.randn(hidden, intermediate).to(torch.bfloat16)
+    gate, up = merged_fc1.chunk(2, dim=0)
+    fc1 = dict(quantize_params_inkling2([(prefix + "gate_proj.weight", gate), (prefix + "up_proj.weight", up)], config))
+    fc2 = dict(quantize_params_inkling2([(prefix + "down_proj.weight", merged_fc2)], config))
+
+    def decoded(sent, leaf):
+        if fmt == "nvfp4":
+            return dequantize_nvfp4(*(sent[prefix + leaf + suffix] for suffix in ("", "_scale", "_amax", "_outer_scale_denominator")))
+        return dequantize_mxfp8(sent[prefix + leaf], sent[prefix + leaf + "_scale"])
+
+    # the engine's w13 rows are [g0, u0, g1, u1, ...]; the trainer's fc1 rows are [gate; up]
+    w13 = decoded(fc1, "w13_weight").view(intermediate, 2, hidden).transpose(0, 1).reshape(2 * intermediate, hidden)
+    assert torch.equal(straight_through_expert_weight(merged_fc1, fmt).view(torch.int16), w13.view(torch.int16))
+    assert torch.equal(
+        straight_through_expert_weight(merged_fc2, fmt).view(torch.int16), decoded(fc2, "w2_weight").view(torch.int16)
+    )
 
 
 def test_unrounded_expert_forward_drops_the_rounding_and_restores_it(monkeypatch):

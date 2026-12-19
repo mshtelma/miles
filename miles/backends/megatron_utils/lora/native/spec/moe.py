@@ -23,10 +23,20 @@ def _attach_routed_host(host: nn.Module, adapter, context: AttachContext) -> Non
     Under expert QAT the host's GEMMs take the merged, rounded expert weights themselves: the host reads
     ``expert_lora_deltas`` (one thunk per local expert, the adapter's ``weight_deltas``) and the adapter adds no branch
     to the output. The factors then get their gradients through the weights (see the model's grouped linear).
+
+    Those weights are computed tensors, not parameters, so the host must hand their weight gradients back to autograd
+    in the same backward: with Megatron's gradient-accumulation fusion TE would write them into a ``main_grad`` the
+    merged weights do not have (and the factors would get none), and a delayed weight-gradient pass would set ``.grad``
+    on them after autograd is done. The fusion is turned off for these hosts only; their frozen bases train nothing.
     """
     if not context.lora.expert_qat:
         attach_adapter_forward(host, adapter)
         return
+    assert not getattr(getattr(host, "config", None), "delay_wgrad_compute", False), (
+        "--lora-expert-qat does not support --delay-wgrad-compute: the merged experts' weight gradients must reach "
+        "the LoRA factors in the backward that computes them"
+    )
+    host.fuse_wgrad_accumulation = False
     adapter.bind_host(host)
     host.expert_lora_deltas = [delta for _weight, delta in adapter.weight_deltas()]
 

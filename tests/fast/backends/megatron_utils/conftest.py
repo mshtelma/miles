@@ -121,4 +121,6 @@ def transformer_engine_quantizer(monkeypatch: pytest.MonkeyPatch) -> Mock:
     engine.pytorch.constants = constants
     for module in (engine, engine.pytorch, constants):
         monkeypatch.setitem(sys.modules, module.__name__, module)
+    # CPU tensors take mxfp8_quantize's PyTorch path; a test of the TE call takes the TE path as on Blackwell
+    monkeypatch.setattr("miles.utils.mxfp8.te_quantizes_mxfp8", lambda device: True)
     return sdk
