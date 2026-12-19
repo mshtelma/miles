@@ -71,7 +71,15 @@ def test_lora_arguments_import_no_megatron_to_hf():
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
-_NO_SNAPSHOTS = dict(
+# the merged-sync flags, as the parser defaults them; validate_lora_args reads every one
+_MERGED_SYNC_OFF = dict(
+    lora_sync_merged=False,
+    lora_expert_qat=False,
+    lora_expert_rounding="nearest",
+    lora_expert_qat_seed=0,
+    lora_expert_scale_mult=1.0,
+)
+_NO_SNAPSHOTS = _MERGED_SYNC_OFF | dict(
     megatron_to_hf_mode="raw",
     save_hf=None,
     eval_hf_dir=None,
@@ -154,7 +162,7 @@ def _single_lora_args(**overrides):
         debug_skip_weight_update=False,
         hf_checkpoint="/hf",
     )
-    return Namespace(**(args | overrides))
+    return Namespace(**(_MERGED_SYNC_OFF | args | overrides))
 
 
 @pytest.mark.parametrize(
@@ -322,7 +330,7 @@ def _bridge_args_without_layout(monkeypatch, *, multi_lora=False, **overrides):
         indep_dp=False,
         non_persistent_ckpt_type=None,
     )
-    return Namespace(**(fields | overrides))
+    return Namespace(**(_MERGED_SYNC_OFF | fields | overrides))
 
 
 def _validate(args):
@@ -428,7 +436,7 @@ def _gpt_oss_export_args(monkeypatch, **overrides):
         debug_rollout_only=False,
         lora_adapter_path=None,
     )
-    return Namespace(**(fields | overrides))
+    return Namespace(**(_MERGED_SYNC_OFF | fields | overrides))
 
 
 def test_a_packed_expert_shared_outer_adapter_refuses_hf_exports_at_launch(monkeypatch):

@@ -104,6 +104,11 @@ class LoRAGroupedFC1(NativeLoRAAdapter):
                 new_lora_b_parameter(reference, (num_local_experts, moe_intermediate, rank)), reference
             ),
         )
+        # routed experts take the expert update scale (--lora-expert-scale-mult); the other adapters the plain one
+        self.scale = context.lora.expert_scale
+
+    def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        return torch.add(out, delta, alpha=self.scale)
 
     def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
         tokens_per_expert = host_args[0]
@@ -119,7 +124,7 @@ class LoRAGroupedFC1(NativeLoRAAdapter):
         for index in range(self.w1_B.shape[0]):
             yield getattr(
                 host, f"weight{index}"
-            ), lambda index=index: self.context.lora.scale * torch.cat(  # config-access-exempt: grouped expert hosts register indexed weight parameters
+            ), lambda index=index: self.scale * torch.cat(  # config-access-exempt: grouped expert hosts register indexed weight parameters
                 [self.w1_B[index].float() @ self.w1_A.float(), self.w3_B[index].float() @ self.w3_A.float()]
             )
 
@@ -182,6 +187,10 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
             "w2_B",
             _mark_expert_param(new_lora_b_parameter(reference, (width, rank), grad_sum_group=ep_group), reference),
         )
+        self.scale = context.lora.expert_scale
+
+    def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        return torch.add(out, delta, alpha=self.scale)
 
     def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
         tokens_per_expert = host_args[0]
@@ -195,7 +204,7 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
         for index in range(self.w2_A.shape[0]):
             yield getattr(
                 host, f"weight{index}"
-            ), lambda index=index: self.context.lora.scale * (  # config-access-exempt: grouped expert hosts register indexed weight parameters
+            ), lambda index=index: self.scale * (  # config-access-exempt: grouped expert hosts register indexed weight parameters
                 self.w2_B.float() @ self.w2_A[index].float()
             )
 

@@ -17,6 +17,20 @@ from miles.backends.megatron_utils.lora.native.modules.moe import (
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 
 
+def _attach_routed_host(host: nn.Module, adapter, context: AttachContext) -> None:
+    """Route one routed-expert adapter onto its grouped host.
+
+    Under expert QAT the host's GEMMs take the merged, rounded expert weights themselves: the host reads
+    ``expert_lora_deltas`` (one thunk per local expert, the adapter's ``weight_deltas``) and the adapter adds no branch
+    to the output. The factors then get their gradients through the weights (see the model's grouped linear).
+    """
+    if not context.lora.expert_qat:
+        attach_adapter_forward(host, adapter)
+        return
+    adapter.bind_host(host)
+    host.expert_lora_deltas = [delta for _weight, delta in adapter.weight_deltas()]
+
+
 class GroupedExpertsSpec:
     """Shared-outer routed experts (shared A / per-expert B for gate/up, the reverse for down).
 
@@ -85,7 +99,7 @@ class GroupedExpertsSpec:
                 width=fc1_width,
                 **common,
             )
-            attach_adapter_forward(fc1, experts.lora_fc1_adapter)
+            _attach_routed_host(fc1, experts.lora_fc1_adapter, context)
             count += 1
         fc2_prefix = context.naming.block_prefix(layer, fc2.weight0, [self.down_hf_leaf])
         fc2_selector = "down_proj" if self.packed_targets else f"0.{self.down_hf_leaf}"
@@ -97,7 +111,7 @@ class GroupedExpertsSpec:
                 width=fc2.weight0.shape[0],
                 **common,
             )
-            attach_adapter_forward(fc2, experts.lora_fc2_adapter)
+            _attach_routed_host(fc2, experts.lora_fc2_adapter, context)
             count += 1
 
         shared = getattr(

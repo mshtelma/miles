@@ -5,6 +5,7 @@ a sigmoid-routed MoE with soft-capped SwiGLU experts.
 Parameters keep the HF checkpoint layouts so weight conversion is a rename.
 """
 
+import contextlib
 from typing import NamedTuple
 
 import torch
@@ -22,6 +23,7 @@ from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_layer import TransformerLayer, get_transformer_layer_offset
 
+from miles.backends.megatron_utils.lora.native.merge import merged_weight
 from miles.utils.replay_base import routing_replay_manager
 from miles_plugins.models.inkling2.ops import (
     attn_res_mix,
@@ -35,6 +37,7 @@ from miles_plugins.models.inkling2.ops import (
     positions_in_sequence,
     relative_attention,
     rms_norm,
+    straight_through_expert_weight,
 )
 from miles_plugins.models.inkling.ops import cp_world, seqlens_from_packed
 from miles_plugins.models.kimi_k3.pipeline import bank_num_rows, pack_stage_boundary, unpack_stage_boundary
@@ -230,21 +233,52 @@ class Inkling2Router(TopKRouter):
         return probs, routing_map
 
 
+_FAKE_QUANT_FORWARD = True
+
+
+@contextlib.contextmanager
+def unrounded_expert_forward():
+    """Run the routed experts on their BF16 weights, without the serving rounding, inside this context.
+
+    For quantization-aware distillation (planned, not implemented here): the BF16 policy's forward over the same
+    LoRA-merged experts, so a teacher and a rounded student differ only by quantization. Nothing enters this context
+    today: the QAT forward and the weight sync keep the serving rounding.
+    """
+    global _FAKE_QUANT_FORWARD
+    previous, _FAKE_QUANT_FORWARD = _FAKE_QUANT_FORWARD, False
+    try:
+        yield
+    finally:
+        _FAKE_QUANT_FORWARD = previous
+
+
 class _ExpertWeightFakeQuant:
     """Trained expert weights as the engine serves them after a sync (``expert_format``, per layer):
     requantizing drops updates below the NVFP4 / MXFP8 step. Frozen weights (a LoRA base) are left as
-    loaded."""
+    loaded, unless LoRA expert QAT merges them (``expert_lora_deltas``)."""
 
     expert_format = "bfloat16"
+    # LoRA expert QAT: one thunk per local expert returning its scaled update, set by the LoRA spec
+    expert_lora_deltas = None
 
     def _get_weight_tensors(self):
         weights = super()._get_weight_tensors()
-        if self.expert_format == "bfloat16":
+        if self.expert_lora_deltas is not None:
+            return [self._merged_expert_weight(index, weight) for index, weight in enumerate(weights)]
+        if self.expert_format == "bfloat16" or not _FAKE_QUANT_FORWARD:
             return weights
         return [
             fake_quantize_expert_weight(weight, self.expert_format) if weight.requires_grad else weight
             for weight in weights
         ]
+
+    def _merged_expert_weight(self, index: int, weight: torch.Tensor) -> torch.Tensor:
+        """``fake_quant(W_base + delta)`` for LoRA expert QAT: the GEMM's weight is the one the sync sends, and the
+        straight-through estimator sends its gradient into the factors through ``delta``."""
+        merged = merged_weight(weight, self.expert_lora_deltas[index]())
+        if self.expert_format == "bfloat16" or not _FAKE_QUANT_FORWARD:
+            return merged
+        return straight_through_expert_weight(merged, self.expert_format)
 
 
 class Inkling2ColumnParallelGroupedLinear(_ExpertWeightFakeQuant, TEColumnParallelGroupedLinear):

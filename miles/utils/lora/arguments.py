@@ -46,6 +46,7 @@ def validate_lora_args(args):
     if args.lora_type is None:
         args.lora_type = _default_lora_type(args)
     validate_multi_lora_args(args)
+    _validate_merged_sync_args(args)
     # checked before the early return: without LoRA nothing would write the destination
     assert (
         args.lora_adapter_convert_save is None or args.lora_adapter_path is not None
@@ -75,6 +76,8 @@ def validate_lora_args(args):
     ), f"LoRA injection is not implemented for --train-backend {args.train_backend}; use megatron or torchtitan"
     assert args.lora_rank > 0, "LoRA requires a positive --lora-rank, including when loading an adapter"
     hf_config = load_hf_config(args.hf_checkpoint)
+    if args.lora_expert_qat:
+        _validate_expert_qat_model(hf_config.model_type)
     args.hf_lora_targets = _resolve_lora_targets(args, hf_config)
     if not args.debug_rollout_only:
         assert_unembed_lora_is_supported(args.hf_lora_targets, hf_config.to_dict())
@@ -108,6 +111,52 @@ def validate_lora_args(args):
             "MoE-expert LoRA layout: %s (--experts-shared-outer-loras).",
             "shared-outer" if args.experts_shared_outer_loras else "per-expert",
         )
+
+
+_INKLING2_MODEL_TYPES = ("inkling2", "inkling2_mm_model")
+
+
+def _validate_expert_qat_model(model_type: str) -> None:
+    """Expert QAT rounds the routed experts to the formats the checkpoint serves; only Inkling 2 has that contract."""
+    assert model_type in _INKLING2_MODEL_TYPES, (
+        f"--lora-expert-qat is implemented for Inkling 2 only, not {model_type!r}: "
+        "it rounds the routed experts to the formats the checkpoint serves"
+    )
+
+
+def _validate_merged_sync_args(args) -> None:
+    """The merged deployment: the engines serve the merged base, and expert QAT trains through the rounded merge.
+
+    The expert flags are refused without --lora-sync-merged, since only the merged sync sends what they describe.
+    """
+    # Inkling 2's experts are encoded by TE's NVFP4/MXFP8 quantizers, which round to nearest and take no seed; a
+    # stochastic encoder shared by QAT and the sync is not implemented yet, so the rounding and seed are refused.
+    assert args.lora_expert_rounding == "nearest", (
+        "--lora-expert-rounding stochastic is not implemented for Inkling 2: its expert encoders round to nearest"
+    )
+    assert args.lora_expert_qat_seed == 0, "--lora-expert-qat-seed seeds stochastic rounding, which is not implemented"
+    if not args.lora_sync_merged:
+        assert not args.lora_expert_qat, (
+            "--lora-expert-qat requires --lora-sync-merged: QAT trains through the merged weights the sync sends"
+        )
+        assert args.lora_expert_scale_mult == 1.0, (
+            "--lora-expert-scale-mult requires --lora-sync-merged: an unmerged adapter export would not record it"
+        )
+        return
+    assert is_lora_enabled(args), "--lora-sync-merged merges a LoRA: set --lora-rank"
+    assert args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw", (
+        "--lora-sync-merged needs the native LoRA path: --train-backend megatron --megatron-to-hf-mode raw"
+    )
+    assert not args.multi_lora, "--lora-sync-merged does not support multi-LoRA"
+    assert args.lora_expert_scale_mult > 0, "--lora-expert-scale-mult must be positive"
+    # the merged expert GEMM is the whole routed-expert update: dropout on the factors' branch has no place in it
+    assert not args.lora_expert_qat or args.lora_dropout == 0, "--lora-expert-qat requires --lora-dropout 0"
+    assert args.update_weight_transfer_mode != "http-lora", (
+        "--lora-sync-merged sends the merged full model, which --update-weight-transfer-mode http-lora does not "
+        "carry"
+    )
+    # the rollout engines serve the merged base, so they run no LoRA; the trainer keeps its adapters
+    args.lora_train_only = True
 
 
 def _resolve_lora_alpha(args) -> float:

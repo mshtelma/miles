@@ -99,6 +99,51 @@ class LoraConfig(BaseConfig):
             )
         ),
     ] = False
+    lora_sync_merged: A[
+        bool,
+        Arg(
+            help=(
+                "Deploy the LoRA policy merged: rollout engines run no LoRA, and every weight sync sends the full "
+                "model, each adapted base weight as bf16(W + sBA). Inkling 2's routed experts are then re-encoded in "
+                "their checkpoint precision (NVFP4 or MXFP8). Requires the native LoRA path "
+                "(--megatron-to-hf-mode raw) and implies --lora-train-only."
+            )
+        ),
+    ] = False
+    lora_expert_qat: A[
+        bool,
+        Arg(
+            help=(
+                "Merged-weight QAT for Inkling 2's routed experts: each expert's GEMM runs on "
+                "fake_quant(W_base + sBA) in its serving format, the bytes --lora-sync-merged sends, with "
+                "straight-through gradients into the LoRA factors. Requires --lora-sync-merged and --lora-dropout 0."
+            )
+        ),
+    ] = False
+    lora_expert_rounding: A[
+        str,
+        Arg(
+            choices=["nearest", "stochastic"],
+            help=(
+                "How merged routed experts round onto their serving format. nearest is TE's encoder; stochastic is "
+                "not implemented for Inkling 2 yet and is refused (default: nearest)"
+            ),
+        ),
+    ] = "nearest"
+    lora_expert_qat_seed: A[
+        int,
+        Arg(help="Seed of stochastic rounding (--lora-expert-rounding stochastic, not implemented yet) (default: 0)"),
+    ] = 0
+    lora_expert_scale_mult: A[
+        float,
+        Arg(
+            help=(
+                "Routed-expert adapters use lora_alpha / lora_rank times this factor. Under Adam the merged expert "
+                "update grows with it. Requires --lora-sync-merged, since an unmerged adapter export would not "
+                "record it (default: 1.0)"
+            )
+        ),
+    ] = 1.0
     experts_shared_outer_loras: A[
         bool,
         Arg(

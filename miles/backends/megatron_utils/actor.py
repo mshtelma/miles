@@ -133,6 +133,9 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
 
 
 class MegatronTrainRayActor(TrainRayActor):
+    # --lora-sync-merged, read once when the weight updater is built (see _init_weight_updater_and_publisher)
+    _sync_merged = False
+
     @property
     def _trains_indexers(self) -> bool:
         # Megatron leaves --dsa-indexer-loss-coeff None unless set, which like 0 means no indexer loss
@@ -353,13 +356,15 @@ class MegatronTrainRayActor(TrainRayActor):
             quantization_config = inkling2_quantization_config(args.hf_checkpoint)
         self.weight_updater = None
         self.snapshot_publisher = None
+        self._sync_merged = args.lora_sync_merged
 
         if update_weights:
             is_lora = lora_rollout_enabled(args)
             self.weight_updater = WeightUpdater(
                 args,
                 self.model,
-                weights_getter=self._get_actor_weights,
+                # --lora-sync-merged: the engines serve the merged policy, so every sync sends it in full
+                weights_getter=self._get_merged_actor_weights if args.lora_sync_merged else self._get_actor_weights,
                 model_name=model_name,
                 quantization_config=quantization_config,
                 iterator_factory=get_hf_weight_iterator,
@@ -588,7 +593,8 @@ class MegatronTrainRayActor(TrainRayActor):
             # Params stay resident for update_weights, which pauses them afterwards.
             torch_memory_saver.pause(tag="grad_buffer")
             torch_memory_saver.pause(tag="default")
-        elif lora_rollout_enabled(self.args):
+        elif is_lora_enabled(self.args):
+            # Trainer allocations depend on training-side LoRA, not engine-side LoRA: merged sync sets lora_train_only.
             # adapter params keep their host backup in "default"; the grad buffers have none
             if not self._grad_buffer_paused:
                 torch_memory_saver.pause(tag="grad_buffer")
@@ -608,7 +614,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def offload_grad_buffer(self) -> None:
         """Free the LoRA grad buffers ahead of sleep(), so the engine can resume its weights first."""
         assert self.args.offload_train
-        assert lora_rollout_enabled(self.args), "only LoRA keeps its grad buffers in a no-backup region"
+        assert is_lora_enabled(self.args), "only LoRA keeps its grad buffers in a no-backup region"
         if self._asleep or self._grad_buffer_paused:
             return
         print_memory("before offload grad buffer")
@@ -626,7 +632,7 @@ class MegatronTrainRayActor(TrainRayActor):
             return
         print_memory("before wake_up model")
 
-        if lora_rollout_enabled(self.args):
+        if is_lora_enabled(self.args):
             torch_memory_saver.resume(tag="default")
             torch_memory_saver.resume(tag="grad_buffer")
             self._grad_buffer_paused = False
@@ -1115,6 +1121,21 @@ class MegatronTrainRayActor(TrainRayActor):
             }
         return dict(self._named_actor_weights(include_model_companion=include_model_companion))
 
+    def _get_merged_actor_weights(self):
+        """The policy the engines serve under --lora-sync-merged: each adapted weight merged (native/merge.py)."""
+        from miles.backends.megatron_utils.lora.native.merge import merged_sync_weights
+
+        name_of = {id(tensor): name for name, tensor in self._named_actor_weights(include_model_companion=True)}
+        return merged_sync_weights(self.model, self._get_actor_weights(), name_of)
+
+    def _merged_sync_context(self):
+        """A sleeping colocated trainer keeps its adapter factors in a host backup; the merge reads them on GPU."""
+        if not self._sync_merged:
+            return nullcontext()
+        from miles.backends.megatron_utils.lora.native.merge import adapter_params_on_gpu
+
+        return adapter_params_on_gpu(self.model)
+
     def _get_actor_weight_version(self) -> int:
         return ModelCompanionWeightVersionUtils.from_params(
             self._get_actor_weights(include_model_companion=True).items()
@@ -1173,7 +1194,8 @@ class MegatronTrainRayActor(TrainRayActor):
                     snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
                 )
             ):
-                self.weight_updater.update_weights(weight_version=weight_version, export_dir=export_dir)
+                with self._merged_sync_context():
+                    self.weight_updater.update_weights(weight_version=weight_version, export_dir=export_dir)
             print_memory("after update_weights")
 
             cell_updaters = self.weight_updater.protocol.cell_updaters_of_cell_id

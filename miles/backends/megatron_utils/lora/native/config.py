@@ -23,10 +23,22 @@ class LoRAConfig:
     a_init_method: str = "xavier"
     num_slots: int | None = None
     seed: int = 0
+    # merged deployment (--lora-sync-merged): every sync sends the merged base, and routed experts are re-encoded
+    merged_sync: bool = False
+    # merged-weight QAT for routed experts (--lora-expert-qat): their GEMMs run on the merged, rounded weights
+    expert_qat: bool = False
+    expert_rounding: str = "nearest"
+    expert_qat_seed: int = 0
+    # routed-expert adapters use scale * expert_scale_mult (--lora-expert-scale-mult, needs merged_sync)
+    expert_scale_mult: float = 1.0
 
     @property
     def scale(self) -> float:
         return self.alpha / self.rank
+
+    @property
+    def expert_scale(self) -> float:
+        return self.scale * self.expert_scale_mult
 
     def selects(self, hf_module: str) -> bool:
         return self.target_modules is None or any(
@@ -43,4 +55,9 @@ class LoRAConfig:
             a_init_method=args.lora_A_init_method,
             num_slots=args.multi_lora_n_adapters if args.multi_lora else None,
             seed=args.backend.seed,
+            merged_sync=args.lora_sync_merged,
+            expert_qat=args.lora_expert_qat,
+            expert_rounding=args.lora_expert_rounding,
+            expert_qat_seed=args.lora_expert_qat_seed,
+            expert_scale_mult=args.lora_expert_scale_mult,
         )

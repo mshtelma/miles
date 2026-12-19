@@ -481,7 +481,20 @@ def test_wake_up_resumes_offloaded_model_once(actor_module, monkeypatch):
 def test_lora_sleep_pauses_the_grad_buffers_and_wake_up_resumes_them(actor_module, monkeypatch):
     """The LoRA grad buffers have no host backup, so a sleep that leaves them out keeps them on the GPU."""
     worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
-    monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: True)
+    monkeypatch.setattr(actor_module, "is_lora_enabled", lambda _args: True)
+
+    worker.sleep()
+    worker.wake_up()
+
+    assert saver.pause.call_args_list == [call(tag="grad_buffer"), call(tag="default")]
+    assert saver.resume.call_args_list == [call(tag="default"), call(tag="grad_buffer")]
+
+
+def test_lora_train_only_still_pauses_the_grad_buffers(actor_module, monkeypatch):
+    """Merged sync sets lora_train_only: the trainer keeps its LoRA (and grad buffers) while the engines run no LoRA."""
+    worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
+    monkeypatch.setattr(actor_module, "is_lora_enabled", lambda _args: True)
+    monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: False)
 
     worker.sleep()
     worker.wake_up()
@@ -493,7 +506,7 @@ def test_lora_sleep_pauses_the_grad_buffers_and_wake_up_resumes_them(actor_modul
 def test_offload_grad_buffer_frees_them_once_and_sleep_does_not_pause_them_again(actor_module, monkeypatch):
     """offload_grad_buffer() and sleep() must pause the grad buffers exactly once between them."""
     worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
-    monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: True)
+    monkeypatch.setattr(actor_module, "is_lora_enabled", lambda _args: True)
 
     worker.offload_grad_buffer()
     worker.offload_grad_buffer()

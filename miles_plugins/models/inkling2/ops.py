@@ -244,18 +244,31 @@ def capped_swiglu(fc1_out: torch.Tensor, probs: torch.Tensor, gate_cap: float, u
     return _CappedSwiGLU.apply(fc1_out, probs, gate_cap, up_cap)
 
 
-def fake_quantize_expert_weight(weight: torch.Tensor, fmt: str) -> torch.Tensor:
-    """One expert weight as the engine serves it after a weight sync, with a straight-through
-    gradient: encoded by the sync's quantizers (TE NVFP4 / MXFP8), then dequantized."""
+def served_expert_weight(weight: torch.Tensor, fmt: str) -> torch.Tensor:
+    """One expert weight as the engine serves it after a weight sync: encoded by the sync's quantizers (TE NVFP4 /
+    MXFP8), then dequantized. Shared by the full-parameter fake quant and the merged LoRA expert QAT."""
     with torch.no_grad():
         if fmt == "nvfp4":
             packed, scales, decode = nvfp4_quantize_1d(weight)
             denominator = torch.tensor(float(nvfp4_weight_e4m3_max()) * FP4_E2M1_MAX, device=weight.device)
-            served = dequantize_nvfp4(packed, scales, decode * denominator, denominator)
-        else:
-            assert fmt == "mxfp8", fmt
-            served = dequantize_mxfp8(*mxfp8_quantize(weight))
-    return weight + (served.to(weight.dtype) - weight).detach()
+            return dequantize_nvfp4(packed, scales, decode * denominator, denominator).to(weight.dtype)
+        assert fmt == "mxfp8", fmt
+        return dequantize_mxfp8(*mxfp8_quantize(weight)).to(weight.dtype)
+
+
+def fake_quantize_expert_weight(weight: torch.Tensor, fmt: str) -> torch.Tensor:
+    """One expert weight as the engine serves it after a weight sync, with a straight-through gradient
+    (``served_expert_weight``)."""
+    served = served_expert_weight(weight, fmt)
+    return weight + (served - weight).detach()
+
+
+def straight_through_expert_weight(weight: torch.Tensor, fmt: str) -> torch.Tensor:
+    """``served_expert_weight`` in the forward, exactly: the value is the served bytes' value (no rounding of
+    ``weight + (served - weight)``), and the gradient is the identity to ``weight``. Merged LoRA expert QAT uses it,
+    so its forward equals what the sync sends bit for bit."""
+    served = served_expert_weight(weight, fmt)
+    return served + (weight - weight.detach())
 
 
 # Rows per backward chunk: bounds the softcap gradient's one fp32 temporary (~0.8 GiB at a 201k vocab).
