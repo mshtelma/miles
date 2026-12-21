@@ -213,12 +213,18 @@ class Inkling2GPTModel(GPTModel):
         mm_vision_grid_thw=None,
         mm_vision_positions=None,
         mm_vision_num_patches=None,
+        output_processor=None,
+        output_processor_context=None,
         **kwargs,
     ):
         if mm_vision_patches is not None and self.pre_process:
             kwargs["decoder_input"] = self._embed_with_images(
                 kwargs["input_ids"], kwargs["position_ids"], mm_vision_patches, mm_vision_grid_thw, mm_vision_positions
             )
+        # GPTModel's output hook, named here: --log-probs-backend fused_lm_head checks the class's forward for it
+        # (check_model_takes_output_processor); passed on only when set, so the default forward is GPTModel's own
+        if output_processor is not None:
+            kwargs.update(output_processor=output_processor, output_processor_context=output_processor_context)
         return super().forward(*args, **kwargs)
 
     def _embed_with_images(self, input_ids, position_ids, patches, grid_thw, positions):
