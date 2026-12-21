@@ -1132,15 +1132,27 @@ def _validate_fused_lm_head_args(args) -> None:
 
 def _validate_fused_lm_head_lora_targets(args) -> None:
     """Bridge wraps a LoRA-adapted output layer in LoRALinear, which has none of the Megatron layer's attributes
-    fused_lm_head reads."""
+    fused_lm_head reads. Native LoRA (every --megatron-to-hf-mode but bridge) keeps the layer and adds the head
+    adapter inside its forward, which ``LMHeadContext.project`` runs on every tile, so the tiles carry the
+    adapter's logits too. Not under sequence parallelism, though: the adapter gathers its input by the setting
+    it was attached with, and ``project`` hands it rows the output processor has already gathered."""
     if args.log_probs_backend != "fused_lm_head" or not is_lora_enabled(args):
         return
     adapted = unembed_lora_targets(args.hf_lora_targets, load_hf_config(args.hf_checkpoint).to_dict())
-    if adapted:
-        raise ValueError(
-            f"--log-probs-backend fused_lm_head does not support LoRA on the output layer ({adapted}); "
-            "leave it out of --target-modules, e.g. --target-modules attn,mlp"
-        )
+    if not adapted:
+        return
+    native = getattr(args, "megatron_to_hf_mode", "raw") != "bridge"
+    # Megatron turns sequence parallelism off at TP 1, whichever of the two validations runs first
+    sequence_parallel = bool(getattr(args, "sequence_parallel", False)) and (
+        getattr(args, "tensor_model_parallel_size", 1) > 1
+    )
+    if native and not sequence_parallel:
+        return
+    where = "under sequence parallelism" if native else "with Megatron-Bridge LoRA (--megatron-to-hf-mode bridge)"
+    raise ValueError(
+        f"--log-probs-backend fused_lm_head does not support LoRA on the output layer ({adapted}) {where}; "
+        "leave it out of --target-modules, e.g. --target-modules attn,mlp"
+    )
 
 
 def _resolve_event_logging(args: argparse.Namespace) -> None:

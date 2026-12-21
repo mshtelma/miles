@@ -96,6 +96,32 @@ def test_the_adapter_changes_only_the_output_side(tied):
     assert adapter.head_A.grad is not None and adapter.head_B.grad is not None
 
 
+@pytest.mark.parametrize("tied", [True, False], ids=["tied", "untied"])
+def test_fused_lm_head_tiles_carry_the_native_head_adapter(tied):
+    """--log-probs-backend fused_lm_head runs the output layer on a tile of rows at a time
+    (LMHeadContext.project); the native adapter lives in that layer's forward, so the tiles' logits and the
+    adapter's gradients are the whole head's, which lets the backend take an adapted head
+    (miles.utils.arguments._validate_fused_lm_head_lora_targets)."""
+    from miles.backends.megatron_utils.lm_head import LMHeadContext
+
+    model = _attached(tied=tied)
+    model.output_layer.sequence_parallel = False  # MCore's layer attribute, which project switches off
+    adapter = model.lora_lm_head_adapter
+    hidden = model.embedding.weight[torch.tensor([1, 4, 7, 2, 9])]
+    whole = model(torch.tensor([1, 4, 7, 2, 9]))
+    want = torch.autograd.grad(whole.square().sum(), (adapter.head_A, adapter.head_B))
+
+    context = LMHeadContext(
+        output_layer=model.output_layer, output_weight=model.shared_embedding_or_output_weight() if tied else None
+    )
+    tiles = torch.cat([context.project(rows) for rows in hidden.split(2)])
+    got = torch.autograd.grad(tiles.square().sum(), (adapter.head_A, adapter.head_B))
+
+    torch.testing.assert_close(tiles, whole)
+    for tile_grad, whole_grad in zip(got, want, strict=True):
+        torch.testing.assert_close(tile_grad, whole_grad)
+
+
 def test_the_vocab_sharded_b_counts_once_per_tp_rank():
     """head_B holds this rank's vocab rows, so Megatron's grad norm must count every rank's shard."""
     head_b = _attached(tied=True).lora_lm_head_adapter.head_B
