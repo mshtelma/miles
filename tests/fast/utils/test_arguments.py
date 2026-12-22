@@ -1356,27 +1356,45 @@ def test_fused_lm_head_backend_rejects_megatron_schedules_it_breaks(megatron_fla
 
 
 @pytest.mark.parametrize(
-    ("backend", "lora_rank", "targets", "rejected"),
+    ("backend", "lora_rank", "targets", "mode", "sequence_parallel", "tp", "rejected"),
     [
-        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj", "lm_head"], True),
-        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj"], False),
-        ("fused_lm_head", 0, ["lm_head"], False),
-        ("fused", 8, ["lm_head"], False),
+        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj", "lm_head"], "bridge", False, 1, "Megatron-Bridge"),
+        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj", "lm_head"], "raw", False, 1, None),
+        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj", "lm_head"], "raw", True, 2, "sequence parallelism"),
+        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj", "lm_head"], "raw", True, 1, None),
+        ("fused_lm_head", 8, ["model.layers.*.self_attn.q_proj"], "bridge", False, 1, None),
+        ("fused_lm_head", 0, ["lm_head"], "bridge", False, 1, None),
+        ("fused", 8, ["lm_head"], "bridge", False, 1, None),
     ],
-    ids=["unembed_adapted", "no_unembed", "lora_off", "other_backend"],
+    ids=[
+        "bridge_unembed",
+        "native_unembed",
+        "native_unembed_sp",
+        "native_unembed_sp_off_at_tp1",
+        "no_unembed",
+        "lora_off",
+        "other_backend",
+    ],
 )
-def test_fused_lm_head_backend_rejects_lora_on_the_output_layer(backend, lora_rank, targets, rejected):
+def test_fused_lm_head_backend_takes_output_layer_lora_only_where_the_tiles_run_it(
+    backend, lora_rank, targets, mode, sequence_parallel, tp, rejected
+):
+    """Native LoRA adapts the head inside the output layer's forward, which every tile runs; Bridge's
+    LoRALinear does not, and under sequence parallelism the native adapter would gather the tiles' rows again."""
     args = SimpleNamespace(
         log_probs_backend=backend,
         lora_rank=lora_rank,
         lora_adapter_path=None,
         hf_lora_targets=targets,
         hf_checkpoint="unused",
+        megatron_to_hf_mode=mode,
+        sequence_parallel=sequence_parallel,
+        tensor_model_parallel_size=tp,
     )
     hf_config = SimpleNamespace(to_dict=lambda: {"model_type": "qwen3"})
     with patch("miles.utils.arguments.load_hf_config", return_value=hf_config):
         if rejected:
-            with pytest.raises(ValueError, match="does not support LoRA on the output layer"):
+            with pytest.raises(ValueError, match=f"does not support LoRA on the output layer .*{rejected}"):
                 _validate_fused_lm_head_lora_targets(args)
         else:
             _validate_fused_lm_head_lora_targets(args)
